@@ -4,15 +4,19 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.TextColor;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.ItemLore;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -28,9 +32,17 @@ public class HyperFishLogClient implements ClientModInitializer {
     private static final int WATCH_TICKS = 40;
 
     /** true면 별 글자의 코드/색을 채팅에 같이 보여준다 (등급 판정이 맞는지 확인용) */
-    private static final boolean DEBUG = true;
+    private static final boolean DEBUG = false;
+
+    /** 별 글자 코드 -> 등급. 확인된 것만 넣었고, 나머지는 "?"로 코드를 보여준다. */
+    private static final int CODE_BASE = 0xE011;   // 별 물고기 공통 글자. 이것만 있으면 은별
+    private static final int CODE_SILVER = -1;     // 은별 전용 코드 (없음)
+    private static final int CODE_GOLD = 0xE003;   // 천사어 (금별) 확인됨
+    private static final int CODE_EMPTY = 0xE000;  // 빈별 (사용자 확인)
+    private static final int CODE_PURPLE = 0x2605; // 보라별(이리듐별): 일반 ★ 글자, 색 #800080 (사용자 확인)
 
     private enum Tier {
+        UNKNOWN("별 ?", "", ChatFormatting.RED),
         NONE("별 없음", "", ChatFormatting.DARK_GRAY),
         EMPTY("빈별", "☆", ChatFormatting.WHITE),
         SILVER("은별", "★", ChatFormatting.GRAY),
@@ -48,13 +60,11 @@ public class HyperFishLogClient implements ClientModInitializer {
         }
     }
 
-    private record Entry(String key, int count) {}
-
     /** 이름 안에서 찾은 별 글자 하나 (코드값, 색 rgb, 없으면 -1) */
     private record Glyph(int codePoint, int rgb) {}
 
-    private List<Entry> snapshot = new ArrayList<>();
-    private boolean hadHook = false;
+    /** 직전 틱의 인벤토리: 아이템 종류(key) -> 총 개수 */
+    private Map<String, Integer> prevTotals = null;
     private int watchLeft = 0;
 
     @Override
@@ -62,6 +72,12 @@ public class HyperFishLogClient implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
     }
 
+    /**
+     * 매 틱마다 인벤토리의 아이템 종류별 총 개수를 직전 틱과 비교한다.
+     * 낚시 중(찌가 있음)이거나 찌가 사라진 직후 WATCH_TICKS 동안 "물고기" 아이템이 늘어나면 낚은 것으로 본다.
+     * 슬롯 위치가 아니라 총 개수로 비교하므로 인벤토리 안에서 옮기는 것은 무시되고,
+     * 찌가 사라지기 전/후 언제 받아도, 바로 다시 던져도 놓치지 않는다.
+     */
     private void onTick(Minecraft client) {
         Player player = client.player;
         if (player == null) {
@@ -69,64 +85,51 @@ public class HyperFishLogClient implements ClientModInitializer {
             return;
         }
 
-        boolean hasHook = player.fishing != null;
-
-        if (hasHook) {
-            snapshot = takeSnapshot(player);
-            hadHook = true;
-            watchLeft = 0;
-            return;
-        }
-
-        if (hadHook) {
-            hadHook = false;
+        if (player.fishing != null) {
             watchLeft = WATCH_TICKS;
-        }
-
-        if (watchLeft > 0) {
+        } else if (watchLeft > 0) {
             watchLeft--;
-            ItemStack caught = findCaught(player);
-            if (caught != null) {
-                announce(client, caught);
-                watchLeft = 0;
-                snapshot = takeSnapshot(player);
-            }
         }
-    }
+        boolean inWindow = watchLeft > 0;
 
-    private void reset() {
-        snapshot = new ArrayList<>();
-        hadHook = false;
-        watchLeft = 0;
-    }
-
-    private List<Entry> takeSnapshot(Player player) {
-        List<Entry> list = new ArrayList<>();
+        Map<String, Integer> totals = new HashMap<>();
+        Map<String, ItemStack> stacks = new HashMap<>();
         int size = player.getInventory().getContainerSize();
         for (int i = 0; i < size; i++) {
             ItemStack s = player.getInventory().getItem(i);
-            list.add(new Entry(s.isEmpty() ? "" : keyOf(s), s.getCount()));
+            if (s.isEmpty()) continue;
+            String key = keyOf(s);
+            totals.merge(key, s.getCount(), Integer::sum);
+            stacks.putIfAbsent(key, s);
         }
-        return list;
-    }
 
-    private ItemStack findCaught(Player player) {
-        int size = Math.min(snapshot.size(), player.getInventory().getContainerSize());
-        for (int i = 0; i < size; i++) {
-            ItemStack now = player.getInventory().getItem(i);
-            if (now.isEmpty()) continue;
-
-            Entry before = snapshot.get(i);
-            String nowKey = keyOf(now);
-
-            boolean isNew = before.key().isEmpty() || !before.key().equals(nowKey);
-            boolean grew = before.key().equals(nowKey) && now.getCount() > before.count();
-
-            if (isNew || grew) {
-                return now.copy();
+        if (prevTotals != null && inWindow) {
+            for (Map.Entry<String, Integer> e : totals.entrySet()) {
+                int before = prevTotals.getOrDefault(e.getKey(), 0);
+                if (e.getValue() > before) {
+                    ItemStack st = stacks.get(e.getKey());
+                    if (st != null && isFish(st)) {
+                        announce(client, st.copy());
+                    }
+                }
             }
         }
-        return null;
+        prevTotals = totals;
+    }
+
+    private void reset() {
+        prevTotals = null;
+        watchLeft = 0;
+    }
+
+    /** 설명(lore)에 "물고기"가 적혀 있으면 물고기 아이템 */
+    private boolean isFish(ItemStack stack) {
+        ItemLore lore = stack.get(DataComponents.LORE);
+        if (lore == null) return false;
+        for (Component line : lore.lines()) {
+            if (line.getString().contains("물고기")) return true;
+        }
+        return false;
     }
 
     private String keyOf(ItemStack s) {
@@ -148,6 +151,13 @@ public class HyperFishLogClient implements ClientModInitializer {
 
         if (tier == Tier.NONE) {
             msg.append(Component.literal("  " + tier.label).withStyle(tier.color));
+        } else if (tier == Tier.UNKNOWN) {
+            // 아직 모르는 별 글자: 코드를 보여줘서 나중에 등록할 수 있게 한다
+            StringBuilder codes = new StringBuilder();
+            for (Glyph g : glyphs) {
+                codes.append(String.format("U+%04X ", g.codePoint()));
+            }
+            msg.append(Component.literal("  별 ? (" + codes.toString().trim() + ")").withStyle(tier.color));
         } else {
             msg.append(Component.literal("  " + tier.symbol + " " + tier.label).withStyle(tier.color));
         }
@@ -205,22 +215,21 @@ public class HyperFishLogClient implements ClientModInitializer {
     private Tier judge(List<Glyph> glyphs) {
         if (glyphs.isEmpty()) return Tier.NONE;
 
-        Glyph g = glyphs.get(0);
-        if (g.codePoint() == '☆') return Tier.EMPTY;
+        // 글자 코드로 판정 (색은 모두 흰색이라 구분 불가)
+        for (Glyph g : glyphs) {
+            int cp = g.codePoint();
+            if (cp == CODE_GOLD) return Tier.GOLD;
+            if (cp == CODE_SILVER) return Tier.SILVER;
+            if (cp == CODE_PURPLE) return Tier.PURPLE; // 일반 ★ 글자 (U+2605, 색 #800080)
+            if (cp == CODE_EMPTY || cp == '☆') return Tier.EMPTY;
+        }
+        // U+E011 하나만 있으면 은별 (사용자 확인)
+        boolean onlyBase = true;
+        for (Glyph g : glyphs) {
+            if (g.codePoint() != CODE_BASE) onlyBase = false;
+        }
+        if (onlyBase) return Tier.SILVER;
 
-        int rgb = g.rgb();
-        if (rgb < 0) return Tier.EMPTY;
-
-        int r = (rgb >> 16) & 0xFF;
-        int gr = (rgb >> 8) & 0xFF;
-        int b = rgb & 0xFF;
-
-        // 금색/노란색: 빨강 높고 파랑 낮음 (FFAA00, FFFF55)
-        if (r > 200 && gr > 130 && b < 130) return Tier.GOLD;
-        // 보라색: 파랑+빨강 높고 초록 낮음 (AA00AA, FF55FF)
-        if (b > 150 && r > 120 && gr < 130) return Tier.PURPLE;
-        // 흰색에 가까우면 빈별, 아니면 은별
-        if (r > 235 && gr > 235 && b > 235) return Tier.EMPTY;
-        return Tier.SILVER;
+        return Tier.UNKNOWN;
     }
 }
