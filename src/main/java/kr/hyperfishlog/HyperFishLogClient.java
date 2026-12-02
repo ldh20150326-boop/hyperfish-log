@@ -138,7 +138,9 @@ public class HyperFishLogClient implements ClientModInitializer {
             msg.append(Component.literal("  (별 정보 없음)").withStyle(ChatFormatting.GRAY));
         }
 
-        client.gui.getChat().addMessage(msg);
+        if (client.player != null) {
+            client.player.sendSystemMessage(msg);
+        }
     }
 
     /** 이름 + 설명에서 별 개수를 읽는다. 별 문자 개수 우선, 없으면 "N성/N별" 숫자. */
