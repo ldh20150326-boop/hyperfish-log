@@ -77,7 +77,7 @@ public class HyperFishLogClient implements ClientModInitializer {
             watchLeft--;
             ItemStack caught = findCaught(player);
             if (caught != null) {
-                announce(player, caught);
+                announce(client, caught);
                 watchLeft = 0;
                 snapshot = takeSnapshot(player);
             }
@@ -124,7 +124,7 @@ public class HyperFishLogClient implements ClientModInitializer {
         return s.getItem().toString() + "|" + s.getHoverName().getString();
     }
 
-    private void announce(Player player, ItemStack stack) {
+    private void announce(Minecraft client, ItemStack stack) {
         String name = stack.getHoverName().getString();
         int stars = countStars(stack);
 
@@ -138,7 +138,7 @@ public class HyperFishLogClient implements ClientModInitializer {
             msg.append(Component.literal("  (별 정보 없음)").withStyle(ChatFormatting.GRAY));
         }
 
-        player.displayClientMessage(msg, false);
+        client.gui.getChat().addMessage(msg);
     }
 
     /** 이름 + 설명에서 별 개수를 읽는다. 별 문자 개수 우선, 없으면 "N성/N별" 숫자. */
