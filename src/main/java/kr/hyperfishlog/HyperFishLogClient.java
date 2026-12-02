@@ -32,7 +32,7 @@ public class HyperFishLogClient implements ClientModInitializer {
     private static final int WATCH_TICKS = 40;
 
     /** true면 별 글자의 코드/색을 채팅에 같이 보여준다 (등급 판정이 맞는지 확인용) */
-    private static final boolean DEBUG = false;
+    private static final boolean DEBUG = true;
 
     /** 별 글자 코드 -> 등급. 확인된 것만 넣었고, 나머지는 "?"로 코드를 보여준다. */
     private static final int CODE_BASE = 0xE011;   // 별 물고기 공통 글자. 이것만 있으면 은별
@@ -147,7 +147,7 @@ public class HyperFishLogClient implements ClientModInitializer {
         String cleanName = stripStarGlyphs(hoverName.getString());
 
         MutableComponent msg = Component.literal("[낚시] ").withStyle(ChatFormatting.AQUA)
-                .append(Component.literal(cleanName).withStyle(ChatFormatting.WHITE));
+                .append(hoverName.copy());
 
         if (tier == Tier.NONE) {
             msg.append(Component.literal("  " + tier.label).withStyle(tier.color));
@@ -175,6 +175,7 @@ public class HyperFishLogClient implements ClientModInitializer {
                     sb.append("  ");
                 }
             }
+            sb.append(" | 원문: ").append(hoverName.toString());
             client.player.sendSystemMessage(Component.literal(sb.toString()).withStyle(ChatFormatting.DARK_GRAY));
         }
     }
