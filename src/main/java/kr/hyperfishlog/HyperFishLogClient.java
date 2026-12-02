@@ -4,39 +4,35 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
-import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.TextColor;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.component.ItemLore;
 
 import java.util.ArrayList;
-import java.util.Optional;
 import java.util.List;
+import java.util.Optional;
 
 /**
- * 낚시로 잡은 물고기의 이름과 별 등급(빈별/은별/금별/보라별)을 내 채팅창에만 표시하는 클라이언트 모드.
+ * 낚시로 잡은 물고기의 이름과 별 등급(별 없음/빈별/은별/금별/보라별)을 내 채팅창에만 표시하는 클라이언트 모드.
  * Minecraft 26.3 (Mojang 이름 사용)
  *
- * 별 등급은 아이템 이름/설명(lore)에 있는 ★ ☆ 글자의 "색"으로 구분한다.
- *   ☆ (또는 별 글자 없음) = 빈별
- *   회색/흰색 ★ = 은별
- *   금색/노란색 ★ = 금별
- *   보라색 ★ = 보라별
+ * 하이퍼팜은 별을 "물고기 이름 바로 뒤"에 특수 아이콘 글자로 붙인다.
+ * 그 글자의 색(+ 글자 모양)으로 등급을 판정한다.
  */
 public class HyperFishLogClient implements ClientModInitializer {
 
     /** 찌가 사라진 뒤 인벤토리 변화를 기다리는 시간(틱). 20틱 = 1초 */
     private static final int WATCH_TICKS = 40;
 
-    /** true면 별을 못 찾았을 때 아이템 설명 원문을 채팅에 같이 보여준다 (서버 형식 확인용) */
+    /** true면 별 글자의 코드/색을 채팅에 같이 보여준다 (등급 판정이 맞는지 확인용) */
     private static final boolean DEBUG = true;
 
     private enum Tier {
-        EMPTY("빈별", "☆", ChatFormatting.DARK_GRAY),
+        NONE("별 없음", "", ChatFormatting.DARK_GRAY),
+        EMPTY("빈별", "☆", ChatFormatting.WHITE),
         SILVER("은별", "★", ChatFormatting.GRAY),
         GOLD("금별", "★", ChatFormatting.GOLD),
         PURPLE("보라별", "★", ChatFormatting.LIGHT_PURPLE);
@@ -53,6 +49,9 @@ public class HyperFishLogClient implements ClientModInitializer {
     }
 
     private record Entry(String key, int count) {}
+
+    /** 이름 안에서 찾은 별 글자 하나 (코드값, 색 rgb, 없으면 -1) */
+    private record Glyph(int codePoint, int rgb) {}
 
     private List<Entry> snapshot = new ArrayList<>();
     private boolean hadHook = false;
@@ -139,93 +138,89 @@ public class HyperFishLogClient implements ClientModInitializer {
     private void announce(Minecraft client, ItemStack stack) {
         if (client.player == null) return;
 
-        String name = stack.getHoverName().getString();
-        int[] counts = countTiers(stack);
-        boolean foundAny = counts[0] + counts[1] + counts[2] + counts[3] > 0;
+        Component hoverName = stack.getHoverName();
+        List<Glyph> glyphs = findStarGlyphs(hoverName);
+        Tier tier = judge(glyphs);
+        String cleanName = stripStarGlyphs(hoverName.getString());
 
         MutableComponent msg = Component.literal("[낚시] ").withStyle(ChatFormatting.AQUA)
-                .append(Component.literal(name).withStyle(ChatFormatting.WHITE));
+                .append(Component.literal(cleanName).withStyle(ChatFormatting.WHITE));
 
-        if (!foundAny) {
-            // 별 글자가 하나도 없으면 빈별로 표시
-            msg.append(Component.literal("  ☆ 빈별").withStyle(Tier.EMPTY.color));
+        if (tier == Tier.NONE) {
+            msg.append(Component.literal("  " + tier.label).withStyle(tier.color));
         } else {
-            // 많이 나온 등급부터 정리해서 표시 (예: ★★★ 금별)
-            for (Tier t : Tier.values()) {
-                int n = counts[t.ordinal()];
-                if (n <= 0) continue;
-                msg.append(Component.literal("  " + t.symbol.repeat(n) + " " + t.label)
-                        .withStyle(t.color));
-            }
+            msg.append(Component.literal("  " + tier.symbol + " " + tier.label).withStyle(tier.color));
         }
 
         client.player.sendSystemMessage(msg);
 
-        if (DEBUG && !foundAny) {
-            client.player.sendSystemMessage(
-                    Component.literal("[디버그] 별 글자 없음. 아이템 원문: " + rawText(stack))
-                            .withStyle(ChatFormatting.DARK_GRAY));
+        if (DEBUG) {
+            StringBuilder sb = new StringBuilder("[디버그] 별 글자: ");
+            if (glyphs.isEmpty()) {
+                sb.append("없음");
+            } else {
+                for (Glyph g : glyphs) {
+                    sb.append(String.format("U+%04X ", g.codePoint()));
+                    sb.append(g.rgb() < 0 ? "색없음" : String.format("#%06X", g.rgb()));
+                    sb.append("  ");
+                }
+            }
+            client.player.sendSystemMessage(Component.literal(sb.toString()).withStyle(ChatFormatting.DARK_GRAY));
         }
     }
 
     // ---------------------------------------------------------------- 별 읽기
 
-    /** 이름 + 설명에서 별 글자를 찾아 등급별 개수를 센다. 배열 순서 = Tier 순서 */
-    private int[] countTiers(ItemStack stack) {
-        int[] counts = new int[Tier.values().length];
-
-        scan(stack.getHoverName(), counts);
-
-        ItemLore lore = stack.get(DataComponents.LORE);
-        if (lore != null) {
-            for (Component line : lore.lines()) {
-                scan(line, counts);
-            }
-        }
-        return counts;
+    private static boolean isStarGlyph(int cp) {
+        // 특수 아이콘 글자(사설 영역) 또는 일반 별 글자
+        return (cp >= 0xE000 && cp <= 0xF8FF) || cp == '★' || cp == '☆' || cp == 0x2B50;
     }
 
-    private void scan(Component component, int[] counts) {
-        component.<Object>visit((style, text) -> {
+    /** 이름(물고기 이름 부분)에서 별 글자들을 찾는다. 설명(lore)의 아이콘은 보지 않는다. */
+    private List<Glyph> findStarGlyphs(Component name) {
+        List<Glyph> found = new ArrayList<>();
+        name.<Object>visit((style, text) -> {
             for (int i = 0; i < text.length(); i++) {
                 char c = text.charAt(i);
-                if (c == '☆') {
-                    counts[Tier.EMPTY.ordinal()]++;
-                } else if (c == '★' || c == '⭐') {
-                    counts[tierOf(style).ordinal()]++;
+                if (isStarGlyph(c)) {
+                    TextColor color = style.getColor();
+                    found.add(new Glyph(c, color == null ? -1 : color.getValue()));
                 }
             }
             return Optional.empty();
         }, Style.EMPTY);
+        return found;
     }
 
-    /** ★ 글자의 색으로 등급 판정 */
-    private Tier tierOf(Style style) {
-        TextColor color = style.getColor();
-        if (color == null) return Tier.SILVER;
+    private String stripStarGlyphs(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!isStarGlyph(c)) sb.append(c);
+        }
+        return sb.toString().trim();
+    }
 
-        int rgb = color.getValue();
+    /** 별 글자의 색으로 등급 판정. 별 글자가 없으면 "별 없음". */
+    private Tier judge(List<Glyph> glyphs) {
+        if (glyphs.isEmpty()) return Tier.NONE;
+
+        Glyph g = glyphs.get(0);
+        if (g.codePoint() == '☆') return Tier.EMPTY;
+
+        int rgb = g.rgb();
+        if (rgb < 0) return Tier.EMPTY;
+
         int r = (rgb >> 16) & 0xFF;
-        int g = (rgb >> 8) & 0xFF;
+        int gr = (rgb >> 8) & 0xFF;
         int b = rgb & 0xFF;
 
         // 금색/노란색: 빨강 높고 파랑 낮음 (FFAA00, FFFF55)
-        if (r > 200 && g > 130 && b < 130) return Tier.GOLD;
+        if (r > 200 && gr > 130 && b < 130) return Tier.GOLD;
         // 보라색: 파랑+빨강 높고 초록 낮음 (AA00AA, FF55FF)
-        if (b > 150 && r > 120 && g < 130) return Tier.PURPLE;
-        // 그 외(회색/흰색 등)
+        if (b > 150 && r > 120 && gr < 130) return Tier.PURPLE;
+        // 흰색에 가까우면 빈별, 아니면 은별
+        if (r > 235 && gr > 235 && b > 235) return Tier.EMPTY;
         return Tier.SILVER;
-    }
-
-    private String rawText(ItemStack stack) {
-        StringBuilder sb = new StringBuilder(stack.getHoverName().getString());
-        ItemLore lore = stack.get(DataComponents.LORE);
-        if (lore != null) {
-            for (Component line : lore.lines()) {
-                sb.append(" | ").append(line.getString());
-            }
-        }
-        String s = sb.toString();
-        return s.length() > 300 ? s.substring(0, 300) + "..." : s;
     }
 }
