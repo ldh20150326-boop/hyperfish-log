@@ -32,14 +32,15 @@ public class HyperFishLogClient implements ClientModInitializer {
     private static final int WATCH_TICKS = 40;
 
     /** true면 별 글자의 코드/색을 채팅에 같이 보여준다 (등급 판정이 맞는지 확인용) */
-    private static final boolean DEBUG = true;
+    private static final boolean DEBUG = false;
 
     /** 별 글자 코드 -> 등급. 확인된 것만 넣었고, 나머지는 "?"로 코드를 보여준다. */
-    private static final int CODE_BASE = 0xE011;   // 별 물고기 공통 글자. 이것만 있으면 은별
-    private static final int CODE_SILVER = -1;     // 은별 전용 코드 (없음)
-    private static final int CODE_GOLD = 0xE003;   // 천사어 (금별) 확인됨
-    private static final int CODE_EMPTY = 0xE000;  // 빈별 (사용자 확인)
-    private static final int CODE_PURPLE = 0x2605; // 보라별(이리듐별): 일반 ★ 글자, 색 #800080 (사용자 확인)
+    // 별 아이콘은 글꼴 hyperfarm:item/rank 의 글자. U+E011(공백 글자)은 모든 별 물고기에 붙으므로 무시한다.
+    private static final int CODE_EMPTY = 0xE003;   // 빈별: 캡처로 확인됨 (☆ 모양으로 그려짐)
+    private static final int CODE_SILVER = 0xE000;  // 은별: 사용자 확인 (은별이 빈별로 나왔던 코드)
+    private static final int CODE_GOLD = 0xE001;    // 금별: 순서로 추정 (미확인)
+    private static final int CODE_PURPLE2 = 0xE002; // 보라별: 순서로 추정 (미확인)
+    private static final int CODE_PURPLE = 0x2605;  // 보라별: 일반 ★ 글자 (사용자 확인)
 
     private enum Tier {
         UNKNOWN("별 ?", "", ChatFormatting.RED),
@@ -159,7 +160,8 @@ public class HyperFishLogClient implements ClientModInitializer {
             }
             msg.append(Component.literal("  별 ? (" + codes.toString().trim() + ")").withStyle(tier.color));
         } else {
-            msg.append(Component.literal("  " + tier.symbol + " " + tier.label).withStyle(tier.color));
+            // 별 아이콘은 이름 옆에 이미 그대로 나오므로 등급 이름만 덧붙인다
+            msg.append(Component.literal("  " + tier.label).withStyle(tier.color));
         }
 
         client.player.sendSystemMessage(msg);
@@ -221,16 +223,9 @@ public class HyperFishLogClient implements ClientModInitializer {
             int cp = g.codePoint();
             if (cp == CODE_GOLD) return Tier.GOLD;
             if (cp == CODE_SILVER) return Tier.SILVER;
-            if (cp == CODE_PURPLE) return Tier.PURPLE; // 일반 ★ 글자 (U+2605, 색 #800080)
+            if (cp == CODE_PURPLE || cp == CODE_PURPLE2) return Tier.PURPLE;
             if (cp == CODE_EMPTY || cp == '☆') return Tier.EMPTY;
         }
-        // U+E011 하나만 있으면 은별 (사용자 확인)
-        boolean onlyBase = true;
-        for (Glyph g : glyphs) {
-            if (g.codePoint() != CODE_BASE) onlyBase = false;
-        }
-        if (onlyBase) return Tier.SILVER;
-
         return Tier.UNKNOWN;
     }
 }
