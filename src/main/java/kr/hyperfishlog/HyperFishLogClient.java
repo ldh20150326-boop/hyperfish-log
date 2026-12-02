@@ -2,13 +2,14 @@ package kr.hyperfishlog;
 
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.component.DataComponentTypes;
-import net.minecraft.component.type.LoreComponent;
-import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.item.ItemStack;
-import net.minecraft.text.Text;
-import net.minecraft.util.Formatting;
+import net.minecraft.ChatFormatting;
+import net.minecraft.client.Minecraft;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.ItemLore;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -16,15 +17,13 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 낚시로 잡은 물고기의 이름과 별(등급)을 내 채팅창에만 표시하는 클라이언트 모드.
+ * 낚시로 잡은 물고기의 이름과 별(등급)을 내 채팅창에만 표시하는 클라이언트 모드. (Minecraft 26.3, Mojang 이름 사용)
  *
  * 동작 방식
  *  1) 낚싯대를 던져 찌가 있는 동안 인벤토리를 매 틱 스냅샷으로 저장
  *  2) 찌가 사라지면(낚아 올림) 일정 시간(WATCH_TICKS) 동안 인벤토리 변화를 감시
  *  3) 새로 들어온 아이템(또는 개수가 늘어난 아이템)을 "잡은 물고기"로 보고
  *     이름 + 설명(lore)에서 별 개수를 읽어 채팅에 표시
- *
- * 서버가 물고기를 어떤 형식(이름/설명)으로 주는지에 따라 STAR_* 상수를 조정해야 할 수 있음.
  */
 public class HyperFishLogClient implements ClientModInitializer {
 
@@ -40,7 +39,7 @@ public class HyperFishLogClient implements ClientModInitializer {
     /** 이름이 아닌 설명(lore)에서 별을 찾을지 여부 */
     private static final boolean SCAN_LORE = true;
 
-    private record Entry(String key, int count, ItemStack stack) {}
+    private record Entry(String key, int count) {}
 
     private List<Entry> snapshot = new ArrayList<>();
     private boolean hadHook = false;
@@ -51,14 +50,14 @@ public class HyperFishLogClient implements ClientModInitializer {
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
     }
 
-    private void onTick(MinecraftClient client) {
-        PlayerEntity player = client.player;
+    private void onTick(Minecraft client) {
+        Player player = client.player;
         if (player == null) {
             reset();
             return;
         }
 
-        boolean hasHook = player.fishHook != null;
+        boolean hasHook = player.fishing != null;
 
         if (hasHook) {
             // 낚시 중: 최신 인벤토리 상태를 계속 저장
@@ -91,21 +90,21 @@ public class HyperFishLogClient implements ClientModInitializer {
         watchLeft = 0;
     }
 
-    private List<Entry> takeSnapshot(PlayerEntity player) {
+    private List<Entry> takeSnapshot(Player player) {
         List<Entry> list = new ArrayList<>();
-        int size = player.getInventory().size();
+        int size = player.getInventory().getContainerSize();
         for (int i = 0; i < size; i++) {
-            ItemStack s = player.getInventory().getStack(i);
-            list.add(new Entry(s.isEmpty() ? "" : keyOf(s), s.getCount(), s.copy()));
+            ItemStack s = player.getInventory().getItem(i);
+            list.add(new Entry(s.isEmpty() ? "" : keyOf(s), s.getCount()));
         }
         return list;
     }
 
     /** 스냅샷과 비교해 새로 생기거나 늘어난 아이템을 찾는다. */
-    private ItemStack findCaught(PlayerEntity player) {
-        int size = Math.min(snapshot.size(), player.getInventory().size());
+    private ItemStack findCaught(Player player) {
+        int size = Math.min(snapshot.size(), player.getInventory().getContainerSize());
         for (int i = 0; i < size; i++) {
-            ItemStack now = player.getInventory().getStack(i);
+            ItemStack now = player.getInventory().getItem(i);
             if (now.isEmpty()) continue;
 
             Entry before = snapshot.get(i);
@@ -122,35 +121,35 @@ public class HyperFishLogClient implements ClientModInitializer {
     }
 
     private String keyOf(ItemStack s) {
-        return s.getItem().toString() + "|" + s.getName().getString();
+        return s.getItem().toString() + "|" + s.getHoverName().getString();
     }
 
-    private void announce(PlayerEntity player, ItemStack stack) {
-        String name = stack.getName().getString();
+    private void announce(Player player, ItemStack stack) {
+        String name = stack.getHoverName().getString();
         int stars = countStars(stack);
 
-        Text msg = Text.literal("[낚시] ").formatted(Formatting.AQUA)
-                .append(Text.literal(name).formatted(Formatting.WHITE));
+        MutableComponent msg = Component.literal("[낚시] ").withStyle(ChatFormatting.AQUA)
+                .append(Component.literal(name).withStyle(ChatFormatting.WHITE));
 
         if (stars > 0) {
-            msg = msg.copy().append(Text.literal("  " + "★".repeat(stars) + " (" + stars + "성)")
-                    .formatted(Formatting.GOLD));
+            msg.append(Component.literal("  " + "★".repeat(stars) + " (" + stars + "성)")
+                    .withStyle(ChatFormatting.GOLD));
         } else {
-            msg = msg.copy().append(Text.literal("  (별 정보 없음)").formatted(Formatting.GRAY));
+            msg.append(Component.literal("  (별 정보 없음)").withStyle(ChatFormatting.GRAY));
         }
 
-        player.sendMessage(msg, false);
+        player.displayClientMessage(msg, false);
     }
 
     /** 이름 + 설명에서 별 개수를 읽는다. 별 문자 개수 우선, 없으면 "N성/N별" 숫자. */
     private int countStars(ItemStack stack) {
         List<String> texts = new ArrayList<>();
-        texts.add(stack.getName().getString());
+        texts.add(stack.getHoverName().getString());
 
         if (SCAN_LORE) {
-            LoreComponent lore = stack.get(DataComponentTypes.LORE);
+            ItemLore lore = stack.get(DataComponents.LORE);
             if (lore != null) {
-                for (Text line : lore.lines()) {
+                for (Component line : lore.lines()) {
                     texts.add(line.getString());
                 }
             }
