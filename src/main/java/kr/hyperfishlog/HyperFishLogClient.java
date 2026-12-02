@@ -1,6 +1,7 @@
 package kr.hyperfishlog;
 
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientEntityEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
@@ -9,6 +10,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.TextColor;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.ItemLore;
@@ -66,11 +68,48 @@ public class HyperFishLogClient implements ClientModInitializer {
 
     /** 직전 틱의 인벤토리: 아이템 종류(key) -> 총 개수 */
     private Map<String, Integer> prevTotals = null;
+    private String[] prevKeys = null;
+    private String[] prevLore = null;
+    private String[] prevCustom = null;
     private int watchLeft = 0;
+
+    /** [임시 진단] 낚시 가방처럼 인벤토리에 안 들어가는 경우를 알아내려고 아이템 변화를 보여준다 */
+    private static final boolean BAG_DEBUG = true;
+
+    /** 낚시 중 나타난 떨어진 아이템(ItemEntity). 아이템 내용은 몇 틱 뒤에 도착하므로 기다렸다가 확인한다. */
+    private static class Pending {
+        final ItemEntity entity;
+        int age = 0;
+
+        Pending(ItemEntity entity) {
+            this.entity = entity;
+        }
+    }
+
+    private final List<Pending> pending = new ArrayList<>();
+    private int tickCounter = 0;
+    private String lastKey = "";
+    private int lastTick = -1000;
 
     @Override
     public void onInitializeClient() {
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
+
+        // 낚시 중(또는 직후)에 떨어진 아이템이 나타나면 기록해 둔다 (낚시 가방에 바로 들어가는 경우 대비)
+        ClientEntityEvents.ENTITY_LOAD.register((entity, world) -> {
+            if (entity instanceof ItemEntity itemEntity && watchLeft > 0) {
+                pending.add(new Pending(itemEntity));
+            }
+        });
+    }
+
+    /** 같은 물고기를 2초 안에 두 번 알리지 않는다 (아이템 엔티티 + 인벤토리 변화 중복 방지) */
+    private void announceOnce(Minecraft client, ItemStack stack) {
+        String key = keyOf(stack);
+        if (key.equals(lastKey) && tickCounter - lastTick < 40) return;
+        lastKey = key;
+        lastTick = tickCounter;
+        announce(client, stack);
     }
 
     /**
@@ -92,17 +131,59 @@ public class HyperFishLogClient implements ClientModInitializer {
             watchLeft--;
         }
         boolean inWindow = watchLeft > 0;
+        tickCounter++;
+
+        // 떨어진 아이템의 내용이 도착하면 물고기인지 확인해서 알린다
+        for (java.util.Iterator<Pending> it = pending.iterator(); it.hasNext(); ) {
+            Pending p = it.next();
+            p.age++;
+            ItemStack st = p.entity.getItem();
+            if (!st.isEmpty()) {
+                if (isFish(st)) {
+                    announceOnce(client, st.copy());
+                }
+                it.remove();
+            } else if (p.age > 20 || p.entity.isRemoved()) {
+                it.remove();
+            }
+        }
 
         Map<String, Integer> totals = new HashMap<>();
         Map<String, ItemStack> stacks = new HashMap<>();
         int size = player.getInventory().getContainerSize();
+        String[] keys = new String[size];
+        String[] lores = new String[size];
+        String[] customs = new String[size];
         for (int i = 0; i < size; i++) {
             ItemStack s = player.getInventory().getItem(i);
+            keys[i] = "";
+            lores[i] = "";
+            customs[i] = "";
             if (s.isEmpty()) continue;
             String key = keyOf(s);
+            keys[i] = key;
+            lores[i] = loreOf(s);
+            customs[i] = String.valueOf(s.get(DataComponents.CUSTOM_DATA));
             totals.merge(key, s.getCount(), Integer::sum);
             stacks.putIfAbsent(key, s);
         }
+
+        // [임시 진단] 낚시 중 같은 아이템의 설명/데이터가 바뀌면(낚시 가방 등) 무엇이 바뀌었는지 채팅에 보여준다
+        if (BAG_DEBUG && inWindow && prevKeys != null && prevKeys.length == size) {
+            int shown = 0;
+            for (int i = 0; i < size && shown < 3; i++) {
+                if (keys[i].isEmpty() || !keys[i].equals(prevKeys[i])) continue;
+                boolean loreChanged = !lores[i].equals(prevLore[i]);
+                boolean dataChanged = !customs[i].equals(prevCustom[i]);
+                if (!loreChanged && !dataChanged) continue;
+                shown++;
+                reportChange(client, i, player.getInventory().getItem(i),
+                        prevLore[i], lores[i], prevCustom[i], customs[i], loreChanged, dataChanged);
+            }
+        }
+        prevKeys = keys;
+        prevLore = lores;
+        prevCustom = customs;
 
         if (prevTotals != null && inWindow) {
             for (Map.Entry<String, Integer> e : totals.entrySet()) {
@@ -110,7 +191,7 @@ public class HyperFishLogClient implements ClientModInitializer {
                 if (e.getValue() > before) {
                     ItemStack st = stacks.get(e.getKey());
                     if (st != null && isFish(st)) {
-                        announce(client, st.copy());
+                        announceOnce(client, st.copy());
                     }
                 }
             }
@@ -120,7 +201,59 @@ public class HyperFishLogClient implements ClientModInitializer {
 
     private void reset() {
         prevTotals = null;
+        prevKeys = null;
+        prevLore = null;
+        prevCustom = null;
+        pending.clear();
         watchLeft = 0;
+    }
+
+    private String loreOf(ItemStack s) {
+        ItemLore lore = s.get(DataComponents.LORE);
+        if (lore == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (Component line : lore.lines()) {
+            sb.append(line.getString()).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static String cut(String s, int max) {
+        return s.length() > max ? s.substring(0, max) + "..." : s;
+    }
+
+    /** [임시 진단] 어느 슬롯의 어떤 줄이 바뀌었는지 채팅에 표시 */
+    private void reportChange(Minecraft client, int slot, ItemStack stack,
+                              String loreBefore, String loreAfter,
+                              String dataBefore, String dataAfter,
+                              boolean loreChanged, boolean dataChanged) {
+        if (client.player == null) return;
+
+        client.player.sendSystemMessage(Component.literal(
+                "[가방변화] 슬롯 " + slot + " : " + stack.getHoverName().getString()).withStyle(ChatFormatting.YELLOW));
+
+        if (loreChanged) {
+            List<String> before = List.of(loreBefore.split("\n"));
+            List<String> after = List.of(loreAfter.split("\n"));
+            int n = 0;
+            for (String line : before) {
+                if (!after.contains(line) && !line.isBlank() && n++ < 6) {
+                    client.player.sendSystemMessage(Component.literal("  - " + cut(line, 80)).withStyle(ChatFormatting.RED));
+                }
+            }
+            n = 0;
+            for (String line : after) {
+                if (!before.contains(line) && !line.isBlank() && n++ < 6) {
+                    client.player.sendSystemMessage(Component.literal("  + " + cut(line, 80)).withStyle(ChatFormatting.GREEN));
+                }
+            }
+        }
+        if (dataChanged) {
+            client.player.sendSystemMessage(Component.literal(
+                    "  데이터 전: " + cut(dataBefore, 160)).withStyle(ChatFormatting.RED));
+            client.player.sendSystemMessage(Component.literal(
+                    "  데이터 후: " + cut(dataAfter, 160)).withStyle(ChatFormatting.GREEN));
+        }
     }
 
     /** 설명(lore)에 "물고기"가 적혀 있으면 물고기 아이템 */
