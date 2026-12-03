@@ -3,8 +3,15 @@ package kr.hyperfishlog;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientEntityEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.ChatFormatting;
+import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.resources.Identifier;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
@@ -12,37 +19,52 @@ import net.minecraft.network.chat.Style;
 import net.minecraft.network.chat.TextColor;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.ItemLore;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 낚시로 잡은 물고기의 이름과 별 등급(별 없음/빈별/은별/금별/보라별)을 내 채팅창에만 표시하는 클라이언트 모드.
  * Minecraft 26.3 (Mojang 이름 사용)
  *
- * 하이퍼팜은 별을 "물고기 이름 바로 뒤"에 특수 아이콘 글자로 붙인다.
- * 그 글자의 색(+ 글자 모양)으로 등급을 판정한다.
+ * - 별은 물고기 이름 바로 뒤의 특수 아이콘 글자(글꼴 hyperfarm:item/rank)이고, 글자 코드로 등급을 판정한다.
+ * - 낚시 가방에 바로 들어가는 물고기는 낚는 순간 나타나는 떨어진 아이템(ItemEntity)으로 알아낸다.
+ * - 가방 아이템 설명의 "물고기이름 | N개"는 종류별 총합이라서, 등급별 개수는 모드가 직접 센다.
+ *   가방 창을 열면 안의 물고기를 읽어 정확하게 맞추고(설명의 총합과 일치할 때만),
+ *   이후 낚을 때마다 해당 등급을 1씩 올린다. 팔거나 요리해서 개수가 바뀌면 가방을 다시 열어야 맞는다.
  */
 public class HyperFishLogClient implements ClientModInitializer {
 
     /** 찌가 사라진 뒤 인벤토리 변화를 기다리는 시간(틱). 20틱 = 1초 */
     private static final int WATCH_TICKS = 40;
 
+    /** 낚은 물고기를 알리기 전에 가방 개수 변화를 기다리는 시간(틱) */
+    private static final int HOLD_TICKS = 10;
+
     /** true면 별 글자의 코드/색을 채팅에 같이 보여준다 (등급 판정이 맞는지 확인용) */
     private static final boolean DEBUG = false;
 
-    /** 별 글자 코드 -> 등급. 확인된 것만 넣었고, 나머지는 "?"로 코드를 보여준다. */
     // 별 아이콘은 글꼴 hyperfarm:item/rank 의 글자. U+E011(공백 글자)은 모든 별 물고기에 붙으므로 무시한다.
     private static final int CODE_EMPTY = 0xE003;   // 빈별: 캡처로 확인됨 (☆ 모양으로 그려짐)
-    private static final int CODE_SILVER = 0xE000;  // 은별: 사용자 확인 (은별이 빈별로 나왔던 코드)
+    private static final int CODE_SILVER = 0xE000;  // 은별: 사용자 확인
     private static final int CODE_GOLD = 0xE001;    // 금별: 순서로 추정 (미확인)
     private static final int CODE_PURPLE2 = 0xE002; // 보라별: 순서로 추정 (미확인)
     private static final int CODE_PURPLE = 0x2605;  // 보라별: 일반 ★ 글자 (사용자 확인)
+
+    /** 가방 설명 줄에서 "물고기이름 | 17개"를 읽는 패턴 */
+    private static final Pattern LORE_COUNT = Pattern.compile("([^|\\n]+?)\\s*\\|\\s*(\\d+)\\s*개");
 
     private enum Tier {
         UNKNOWN("별 ?", "", ChatFormatting.RED),
@@ -66,15 +88,8 @@ public class HyperFishLogClient implements ClientModInitializer {
     /** 이름 안에서 찾은 별 글자 하나 (코드값, 색 rgb, 없으면 -1) */
     private record Glyph(int codePoint, int rgb) {}
 
-    /** 직전 틱의 인벤토리: 아이템 종류(key) -> 총 개수 */
-    private Map<String, Integer> prevTotals = null;
-    private String[] prevKeys = null;
-    private String[] prevLore = null;
-    private String[] prevCustom = null;
-    private int watchLeft = 0;
-
-    /** [임시 진단] 낚시 가방처럼 인벤토리에 안 들어가는 경우를 알아내려고 아이템 변화를 보여준다 */
-    private static final boolean BAG_DEBUG = true;
+    /** 낚은 직후 알림을 잠깐 붙잡아 두는 정보 (가방 개수 변화를 기다림) */
+    private record Holding(ItemStack stack, String name, Tier tier, int deadline) {}
 
     /** 낚시 중 나타난 떨어진 아이템(ItemEntity). 아이템 내용은 몇 틱 뒤에 도착하므로 기다렸다가 확인한다. */
     private static class Pending {
@@ -86,14 +101,34 @@ public class HyperFishLogClient implements ClientModInitializer {
         }
     }
 
+    /** 직전 틱의 인벤토리: 아이템 종류(key) -> 총 개수 */
+    private Map<String, Integer> prevTotals = null;
+    private int watchLeft = 0;
+
     private final List<Pending> pending = new ArrayList<>();
     private int tickCounter = 0;
     private String lastKey = "";
     private int lastTick = -1000;
 
+    private Holding holding = null;
+
+    /** 직전 틱의 가방 설명 합계: 물고기 이름 -> 총 개수 */
+    private Map<String, Integer> prevBagTotals = null;
+    /** 물고기 이름 -> 등급별 개수 (Tier 순서) */
+    private final Map<String, int[]> tally = new HashMap<>();
+    /** 등급별 개수를 믿어도 되는 물고기 이름 */
+    private final Set<String> trusted = new HashSet<>();
+
     @Override
     public void onInitializeClient() {
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
+
+        // 서버가 채팅으로 알려 주는 "버프이름 32분 59초 남음"을 읽어서 화면에 남은 시간을 표시한다
+        ClientReceiveMessageEvents.GAME.register((message, overlay) -> readBuffMessage(message));
+        HudElementRegistry.attachElementBefore(
+                VanillaHudElements.CHAT,
+                Identifier.fromNamespaceAndPath("hyperfish-log", "buff_timers"),
+                this::renderBuffs);
 
         // 낚시 중(또는 직후)에 떨어진 아이템이 나타나면 기록해 둔다 (낚시 가방에 바로 들어가는 경우 대비)
         ClientEntityEvents.ENTITY_LOAD.register((entity, world) -> {
@@ -103,21 +138,6 @@ public class HyperFishLogClient implements ClientModInitializer {
         });
     }
 
-    /** 같은 물고기를 2초 안에 두 번 알리지 않는다 (아이템 엔티티 + 인벤토리 변화 중복 방지) */
-    private void announceOnce(Minecraft client, ItemStack stack) {
-        String key = keyOf(stack);
-        if (key.equals(lastKey) && tickCounter - lastTick < 40) return;
-        lastKey = key;
-        lastTick = tickCounter;
-        announce(client, stack);
-    }
-
-    /**
-     * 매 틱마다 인벤토리의 아이템 종류별 총 개수를 직전 틱과 비교한다.
-     * 낚시 중(찌가 있음)이거나 찌가 사라진 직후 WATCH_TICKS 동안 "물고기" 아이템이 늘어나면 낚은 것으로 본다.
-     * 슬롯 위치가 아니라 총 개수로 비교하므로 인벤토리 안에서 옮기는 것은 무시되고,
-     * 찌가 사라지기 전/후 언제 받아도, 바로 다시 던져도 놓치지 않는다.
-     */
     private void onTick(Minecraft client) {
         Player player = client.player;
         if (player == null) {
@@ -134,7 +154,7 @@ public class HyperFishLogClient implements ClientModInitializer {
         tickCounter++;
 
         // 떨어진 아이템의 내용이 도착하면 물고기인지 확인해서 알린다
-        for (java.util.Iterator<Pending> it = pending.iterator(); it.hasNext(); ) {
+        for (Iterator<Pending> it = pending.iterator(); it.hasNext(); ) {
             Pending p = it.next();
             p.age++;
             ItemStack st = p.entity.getItem();
@@ -148,42 +168,17 @@ public class HyperFishLogClient implements ClientModInitializer {
             }
         }
 
+        // 인벤토리의 아이템 종류별 총 개수를 직전 틱과 비교
         Map<String, Integer> totals = new HashMap<>();
         Map<String, ItemStack> stacks = new HashMap<>();
         int size = player.getInventory().getContainerSize();
-        String[] keys = new String[size];
-        String[] lores = new String[size];
-        String[] customs = new String[size];
         for (int i = 0; i < size; i++) {
             ItemStack s = player.getInventory().getItem(i);
-            keys[i] = "";
-            lores[i] = "";
-            customs[i] = "";
             if (s.isEmpty()) continue;
             String key = keyOf(s);
-            keys[i] = key;
-            lores[i] = loreOf(s);
-            customs[i] = String.valueOf(s.get(DataComponents.CUSTOM_DATA));
             totals.merge(key, s.getCount(), Integer::sum);
             stacks.putIfAbsent(key, s);
         }
-
-        // [임시 진단] 낚시 중 같은 아이템의 설명/데이터가 바뀌면(낚시 가방 등) 무엇이 바뀌었는지 채팅에 보여준다
-        if (BAG_DEBUG && inWindow && prevKeys != null && prevKeys.length == size) {
-            int shown = 0;
-            for (int i = 0; i < size && shown < 3; i++) {
-                if (keys[i].isEmpty() || !keys[i].equals(prevKeys[i])) continue;
-                boolean loreChanged = !lores[i].equals(prevLore[i]);
-                boolean dataChanged = !customs[i].equals(prevCustom[i]);
-                if (!loreChanged && !dataChanged) continue;
-                shown++;
-                reportChange(client, i, player.getInventory().getItem(i),
-                        prevLore[i], lores[i], prevCustom[i], customs[i], loreChanged, dataChanged);
-            }
-        }
-        prevKeys = keys;
-        prevLore = lores;
-        prevCustom = customs;
 
         if (prevTotals != null && inWindow) {
             for (Map.Entry<String, Integer> e : totals.entrySet()) {
@@ -197,66 +192,131 @@ public class HyperFishLogClient implements ClientModInitializer {
             }
         }
         prevTotals = totals;
+
+        // 가방 설명의 합계 변화 처리 + 가방 창이 열려 있으면 등급별 개수 맞추기
+        Map<String, Integer> bagTotals = parseBagTotals(player);
+        handleBag(client, bagTotals);
+        syncFromScreen(client, player, bagTotals);
+
+        // 가방 개수 변화가 없으면(인벤토리로 들어간 경우 등) 기다리던 알림을 그냥 표시
+        if (holding != null && tickCounter >= holding.deadline()) {
+            flushHolding(client);
+        }
     }
 
     private void reset() {
         prevTotals = null;
-        prevKeys = null;
-        prevLore = null;
-        prevCustom = null;
+        prevBagTotals = null;
+        holding = null;
+        tally.clear();
+        trusted.clear();
         pending.clear();
         watchLeft = 0;
     }
 
-    private String loreOf(ItemStack s) {
-        ItemLore lore = s.get(DataComponents.LORE);
-        if (lore == null) return "";
-        StringBuilder sb = new StringBuilder();
-        for (Component line : lore.lines()) {
-            sb.append(line.getString()).append('\n');
-        }
-        return sb.toString();
-    }
+    // ---------------------------------------------------------------- 음식 버프 남은 시간
 
-    private static String cut(String s, int max) {
-        return s.length() > max ? s.substring(0, max) + "..." : s;
-    }
+    /** "낚시 등급 보너스 + 2% 32분 59초 남음" 같은 채팅 줄을 읽는 패턴 (시간/분/초는 있는 것만) */
+    private static final Pattern BUFF_LINE = Pattern.compile(
+            "(.*?)\\s*(?:(\\d+)\\s*시간\\s*)?(?:(\\d+)\\s*분\\s*)?(?:(\\d+)\\s*초)?\\s*남음");
 
-    /** [임시 진단] 어느 슬롯의 어떤 줄이 바뀌었는지 채팅에 표시 */
-    private void reportChange(Minecraft client, int slot, ItemStack stack,
-                              String loreBefore, String loreAfter,
-                              String dataBefore, String dataAfter,
-                              boolean loreChanged, boolean dataChanged) {
-        if (client.player == null) return;
+    private static final int MAX_BUFFS = 10;
 
-        client.player.sendSystemMessage(Component.literal(
-                "[가방변화] 슬롯 " + slot + " : " + stack.getHoverName().getString()).withStyle(ChatFormatting.YELLOW));
+    /** 버프 이름 -> 끝나는 시각(밀리초) */
+    private final Map<String, Long> buffs = new LinkedHashMap<>();
 
-        if (loreChanged) {
-            List<String> before = List.of(loreBefore.split("\n"));
-            List<String> after = List.of(loreAfter.split("\n"));
-            int n = 0;
-            for (String line : before) {
-                if (!after.contains(line) && !line.isBlank() && n++ < 6) {
-                    client.player.sendSystemMessage(Component.literal("  - " + cut(line, 80)).withStyle(ChatFormatting.RED));
-                }
+    private void readBuffMessage(Component message) {
+        long now = System.currentTimeMillis();
+        for (String line : message.getString().split("\n")) {
+            // 서버가 현재 버프 목록을 다시 알려 주는 줄이면 목록을 새로 시작 (끝난 버프가 남지 않게)
+            if (line.contains("지금 걸린 버프")) {
+                buffs.clear();
+                continue;
             }
-            n = 0;
-            for (String line : after) {
-                if (!before.contains(line) && !line.isBlank() && n++ < 6) {
-                    client.player.sendSystemMessage(Component.literal("  + " + cut(line, 80)).withStyle(ChatFormatting.GREEN));
-                }
+
+            Matcher m = BUFF_LINE.matcher(line);
+            if (!m.find()) continue;
+            if (m.group(2) == null && m.group(3) == null && m.group(4) == null) continue;
+
+            long seconds = 0;
+            if (m.group(2) != null) seconds += Long.parseLong(m.group(2)) * 3600;
+            if (m.group(3) != null) seconds += Long.parseLong(m.group(3)) * 60;
+            if (m.group(4) != null) seconds += Long.parseLong(m.group(4));
+
+            String name = stripStarGlyphs(m.group(1)).replaceFirst("^[\\-•·\\s]+", "").trim();
+            if (name.isEmpty()) continue;
+
+            buffs.remove(name); // 다시 먹으면 맨 아래로
+            buffs.put(name, now + seconds * 1000L);
+            while (buffs.size() > MAX_BUFFS) {
+                Iterator<String> it = buffs.keySet().iterator();
+                it.next();
+                it.remove();
             }
-        }
-        if (dataChanged) {
-            client.player.sendSystemMessage(Component.literal(
-                    "  데이터 전: " + cut(dataBefore, 160)).withStyle(ChatFormatting.RED));
-            client.player.sendSystemMessage(Component.literal(
-                    "  데이터 후: " + cut(dataAfter, 160)).withStyle(ChatFormatting.GREEN));
         }
     }
 
-    /** 설명(lore)에 "물고기"가 적혀 있으면 물고기 아이템 */
+    private static String formatRemaining(long millis) {
+        long total = Math.max(0, millis / 1000);
+        long h = total / 3600;
+        long m = (total % 3600) / 60;
+        long s = total % 60;
+        if (h > 0) return h + "시간 " + m + "분";
+        if (m > 0) return m + "분 " + String.format("%02d", s) + "초";
+        return s + "초";
+    }
+
+    /** 화면 왼쪽 위에 버프별 남은 시간을 그린다 */
+    private void renderBuffs(GuiGraphicsExtractor graphics, DeltaTracker deltaTracker) {
+        if (buffs.isEmpty()) return;
+
+        long now = System.currentTimeMillis();
+        buffs.values().removeIf(end -> end <= now);
+        if (buffs.isEmpty()) return;
+
+        Minecraft mc = Minecraft.getInstance();
+        int x = 6;
+        int y = 28;
+        for (Map.Entry<String, Long> e : buffs.entrySet()) {
+            long remain = e.getValue() - now;
+            String text = e.getKey() + "  " + formatRemaining(remain);
+
+            // 5분 미만 노랑, 1분 미만 빨강
+            int color = 0xFF55FF55;
+            if (remain < 60_000) color = 0xFFFF5555;
+            else if (remain < 300_000) color = 0xFFFFFF55;
+
+            int width = mc.font.width(text);
+            graphics.fill(x - 2, y - 2, x + width + 2, y + 10, 0x88000000);
+            graphics.text(mc.font, text, x, y, color, true);
+            y += 13;
+        }
+    }
+
+    // ---------------------------------------------------------------- 낚은 물고기 알림
+
+    /** 같은 물고기를 2초 안에 두 번 알리지 않는다 (아이템 엔티티 + 인벤토리 변화 중복 방지) */
+    private void announceOnce(Minecraft client, ItemStack stack) {
+        String key = keyOf(stack);
+        if (key.equals(lastKey) && tickCounter - lastTick < 40) return;
+        lastKey = key;
+        lastTick = tickCounter;
+
+        flushHolding(client); // 앞의 알림이 남아 있으면 먼저 표시
+
+        Component hoverName = stack.getHoverName();
+        Tier tier = judge(findStarGlyphs(hoverName));
+        String name = stripStarGlyphs(hoverName.getString());
+        holding = new Holding(stack, name, tier, tickCounter + HOLD_TICKS);
+    }
+
+    private void flushHolding(Minecraft client) {
+        if (holding != null) {
+            announce(client, holding.stack(), null);
+            holding = null;
+        }
+    }
+
     private boolean isFish(ItemStack stack) {
         ItemLore lore = stack.get(DataComponents.LORE);
         if (lore == null) return false;
@@ -270,22 +330,118 @@ public class HyperFishLogClient implements ClientModInitializer {
         return s.getItem().toString() + "|" + s.getHoverName().getString();
     }
 
+    // ---------------------------------------------------------------- 가방 개수
+
+    /** 인벤토리의 물고기가 아닌 아이템 설명에서 "이름 | N개" 줄을 모아 이름별 총 개수로 만든다 (가방 아이템) */
+    private Map<String, Integer> parseBagTotals(Player player) {
+        Map<String, Integer> result = new HashMap<>();
+        int size = player.getInventory().getContainerSize();
+        for (int i = 0; i < size; i++) {
+            ItemStack s = player.getInventory().getItem(i);
+            if (s.isEmpty() || isFish(s)) continue;
+            ItemLore lore = s.get(DataComponents.LORE);
+            if (lore == null) continue;
+            for (Component line : lore.lines()) {
+                Matcher m = LORE_COUNT.matcher(line.getString());
+                if (!m.find()) continue;
+                String name = stripStarGlyphs(m.group(1));
+                if (name.isEmpty()) continue;
+                try {
+                    result.putIfAbsent(name, Integer.parseInt(m.group(2)));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return result;
+    }
+
+    private static int sum(int[] arr) {
+        int s = 0;
+        for (int v : arr) s += v;
+        return s;
+    }
+
+    /** 가방 설명 합계가 바뀌었을 때: 방금 낚은 물고기면 그 등급을 올리고 개수와 함께 표시 */
+    private void handleBag(Minecraft client, Map<String, Integer> cur) {
+        if (prevBagTotals != null) {
+            for (Map.Entry<String, Integer> e : cur.entrySet()) {
+                String name = e.getKey();
+                int now = e.getValue();
+                int before = prevBagTotals.getOrDefault(name, 0);
+                if (now == before) continue;
+
+                if (now > before && holding != null && holding.name().equals(name)) {
+                    int[] t = tally.computeIfAbsent(name, k -> new int[Tier.values().length]);
+                    if (trusted.contains(name)) {
+                        t[holding.tier().ordinal()] += now - before;
+                        if (sum(t) != now) trusted.remove(name);
+                    }
+                    announce(client, holding.stack(), bagSuffix(name, holding.tier(), now));
+                    holding = null;
+                } else {
+                    // 합계는 바뀌었는데 어떤 등급인지 모름 (판매, 요리, 옮김 등) -> 가방을 다시 열 때까지 믿지 않는다
+                    trusted.remove(name);
+                }
+            }
+            for (String name : prevBagTotals.keySet()) {
+                if (!cur.containsKey(name)) trusted.remove(name);
+            }
+        }
+        prevBagTotals = cur;
+    }
+
+    private String bagSuffix(String name, Tier tier, int total) {
+        int[] t = tally.get(name);
+        if (trusted.contains(name) && t != null) {
+            return "가방 " + tier.label + " " + name + " " + t[tier.ordinal()] + "마리 · " + name + " 총 " + total + "마리";
+        }
+        return "가방 " + name + " 총 " + total + "마리 · 등급별 개수는 가방을 한 번 열면 표시";
+    }
+
+    /**
+     * 가방 창(컨테이너 화면)이 열려 있으면 안의 물고기를 읽어 등급별 개수를 맞춘다.
+     * 가방 설명의 합계와 모든 물고기가 일치할 때만 믿는다 (다른 상자와 헷갈리지 않게).
+     */
+    private void syncFromScreen(Minecraft client, Player player, Map<String, Integer> bagTotals) {
+        if (!(client.screen instanceof AbstractContainerScreen<?> screen)) return;
+        if (bagTotals.isEmpty()) return;
+
+        Map<String, int[]> seen = new HashMap<>();
+        for (Slot slot : screen.getMenu().slots) {
+            if (slot.container == player.getInventory()) continue; // 내 인벤토리 칸은 제외
+            ItemStack st = slot.getItem();
+            if (st.isEmpty() || !isFish(st)) continue;
+            String name = stripStarGlyphs(st.getHoverName().getString());
+            Tier tier = judge(findStarGlyphs(st.getHoverName()));
+            int[] arr = seen.computeIfAbsent(name, k -> new int[Tier.values().length]);
+            arr[tier.ordinal()] += st.getCount();
+        }
+        if (seen.isEmpty()) return;
+
+        for (Map.Entry<String, int[]> e : seen.entrySet()) {
+            Integer lore = bagTotals.get(e.getKey());
+            if (lore == null || lore != sum(e.getValue())) return;
+        }
+
+        for (Map.Entry<String, int[]> e : seen.entrySet()) {
+            tally.put(e.getKey(), e.getValue());
+            trusted.add(e.getKey());
+        }
+    }
+
     // ---------------------------------------------------------------- 표시
 
-    private void announce(Minecraft client, ItemStack stack) {
+    private void announce(Minecraft client, ItemStack stack, String suffix) {
         if (client.player == null) return;
 
         Component hoverName = stack.getHoverName();
         List<Glyph> glyphs = findStarGlyphs(hoverName);
         Tier tier = judge(glyphs);
-        String cleanName = stripStarGlyphs(hoverName.getString());
 
         MutableComponent msg = Component.literal("[낚시] ").withStyle(ChatFormatting.AQUA)
                 .append(hoverName.copy());
 
-        if (tier == Tier.NONE) {
-            msg.append(Component.literal("  " + tier.label).withStyle(tier.color));
-        } else if (tier == Tier.UNKNOWN) {
+        if (tier == Tier.UNKNOWN) {
             // 아직 모르는 별 글자: 코드를 보여줘서 나중에 등록할 수 있게 한다
             StringBuilder codes = new StringBuilder();
             for (Glyph g : glyphs) {
@@ -295,6 +451,10 @@ public class HyperFishLogClient implements ClientModInitializer {
         } else {
             // 별 아이콘은 이름 옆에 이미 그대로 나오므로 등급 이름만 덧붙인다
             msg.append(Component.literal("  " + tier.label).withStyle(tier.color));
+        }
+
+        if (suffix != null) {
+            msg.append(Component.literal("  (" + suffix + ")").withStyle(ChatFormatting.GRAY));
         }
 
         client.player.sendSystemMessage(msg);
@@ -347,11 +507,10 @@ public class HyperFishLogClient implements ClientModInitializer {
         return sb.toString().trim();
     }
 
-    /** 별 글자의 색으로 등급 판정. 별 글자가 없으면 "별 없음". */
+    /** 별 글자 코드로 등급 판정. 별 글자가 없으면 "별 없음". */
     private Tier judge(List<Glyph> glyphs) {
         if (glyphs.isEmpty()) return Tier.NONE;
 
-        // 글자 코드로 판정 (색은 모두 흰색이라 구분 불가)
         for (Glyph g : glyphs) {
             int cp = g.codePoint();
             if (cp == CODE_GOLD) return Tier.GOLD;
