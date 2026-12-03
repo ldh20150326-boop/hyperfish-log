@@ -130,6 +130,12 @@ public class HyperFishLogClient implements ClientModInitializer {
                 Identifier.fromNamespaceAndPath("hyperfish-log", "buff_timers"),
                 this::renderBuffs);
 
+        // 손에 든 도구의 남은 내구도를 화면에 표시한다
+        HudElementRegistry.attachElementBefore(
+                VanillaHudElements.CHAT,
+                Identifier.fromNamespaceAndPath("hyperfish-log", "durability"),
+                this::renderDurability);
+
         // 낚시 중(또는 직후)에 떨어진 아이템이 나타나면 기록해 둔다 (낚시 가방에 바로 들어가는 경우 대비)
         ClientEntityEvents.ENTITY_LOAD.register((entity, world) -> {
             if (entity instanceof ItemEntity itemEntity && watchLeft > 0) {
@@ -291,6 +297,37 @@ public class HyperFishLogClient implements ClientModInitializer {
             graphics.text(mc.font, text, x, y, color, true);
             y += 13;
         }
+    }
+
+    // ---------------------------------------------------------------- 도구 내구도
+
+    /** 손에 든 도구가 내구도가 있는 아이템이면 "도구이름  내구도 209 / 1561"을 화면 왼쪽 위에 그린다 */
+    private void renderDurability(GuiGraphicsExtractor graphics, DeltaTracker deltaTracker) {
+        Minecraft mc = Minecraft.getInstance();
+        Player player = mc.player;
+        if (player == null) return;
+
+        ItemStack stack = player.getMainHandItem();
+        if (stack.isEmpty() || !stack.isDamageableItem()) return;
+
+        int max = stack.getMaxDamage();
+        if (max <= 0) return;
+        int left = max - stack.getDamageValue();
+        double ratio = (double) left / max;
+
+        // 30% 이하 노랑, 10% 이하 빨강
+        int color = 0xFF55FF55;
+        if (ratio <= 0.10) color = 0xFFFF5555;
+        else if (ratio <= 0.30) color = 0xFFFFFF55;
+
+        String name = stripStarGlyphs(stack.getHoverName().getString());
+        String text = name + "  내구도 " + left + " / " + max;
+
+        int x = 6;
+        int y = 12;
+        int width = mc.font.width(text);
+        graphics.fill(x - 2, y - 2, x + width + 2, y + 10, 0x88000000);
+        graphics.text(mc.font, text, x, y, color, true);
     }
 
     // ---------------------------------------------------------------- 낚은 물고기 알림
