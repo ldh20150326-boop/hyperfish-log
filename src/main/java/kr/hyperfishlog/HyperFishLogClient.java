@@ -301,7 +301,7 @@ public class HyperFishLogClient implements ClientModInitializer {
 
     // ---------------------------------------------------------------- 도구 내구도
 
-    /** 손에 든 도구가 내구도가 있는 아이템이면 "도구이름  내구도 209 / 1561"을 화면 왼쪽 위에 그린다 */
+    /** 손에 든 도구가 내구도가 있는 아이템이면 "내구도 209 / 1561"을 돈 표시 오른쪽에 그린다 */
     private void renderDurability(GuiGraphicsExtractor graphics, DeltaTracker deltaTracker) {
         Minecraft mc = Minecraft.getInstance();
         Player player = mc.player;
@@ -320,12 +320,15 @@ public class HyperFishLogClient implements ClientModInitializer {
         if (ratio <= 0.10) color = 0xFFFF5555;
         else if (ratio <= 0.30) color = 0xFFFFFF55;
 
-        String name = stripStarGlyphs(stack.getHoverName().getString());
-        String text = name + "  내구도 " + left + " / " + max;
-
-        int x = 6;
-        int y = 12;
+        String text = "내구도 " + left + " / " + max;
         int width = mc.font.width(text);
+
+        // 화면 아래, 돈 표시 오른쪽: 가운데에서 오른쪽으로 150칸, 돈 첫째 줄 높이
+        int screenW = mc.getWindow().getGuiScaledWidth();
+        int screenH = mc.getWindow().getGuiScaledHeight();
+        int x = screenW / 2 + 150;
+        int y = screenH - 27;
+        if (x + width + 2 > screenW) x = screenW - width - 2; // 화면 밖으로 나가면 왼쪽으로 당김
         graphics.fill(x - 2, y - 2, x + width + 2, y + 10, 0x88000000);
         graphics.text(mc.font, text, x, y, color, true);
     }
