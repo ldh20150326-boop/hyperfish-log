@@ -51,8 +51,8 @@ public class HyperFishLogClient implements ClientModInitializer {
     /** 찌가 사라진 뒤 인벤토리 변화를 기다리는 시간(틱). 20틱 = 1초 */
     private static final int WATCH_TICKS = 40;
 
-    /** 낚은 물고기를 알리기 전에 가방 개수 변화를 기다리는 시간(틱) */
-    private static final int HOLD_TICKS = 10;
+    /** 물고기 아이템 후보와 가방 개수 증가가 서로 짝을 찾을 수 있는 시간(틱) */
+    private static final int CANDIDATE_TICKS = 20;
 
     /** true면 별 글자의 코드/색을 채팅에 같이 보여준다 (등급 판정이 맞는지 확인용) */
     private static final boolean DEBUG = false;
@@ -89,8 +89,11 @@ public class HyperFishLogClient implements ClientModInitializer {
     /** 이름 안에서 찾은 별 글자 하나 (코드값, 색 rgb, 없으면 -1) */
     private record Glyph(int codePoint, int rgb) {}
 
-    /** 낚은 직후 알림을 잠깐 붙잡아 두는 정보 (가방 개수 변화를 기다림) */
-    private record Holding(ItemStack stack, String name, Tier tier, int deadline) {}
+    /** 내 찌 근처에서 나타난 물고기 아이템 후보. 내 것인지는 내 가방/인벤토리 개수가 늘어야 확정된다. */
+    private record Candidate(ItemStack stack, String name, Tier tier, int expire) {}
+
+    /** 내 가방 개수는 늘었는데 아직 어떤 물고기 아이템인지 못 찾은 경우 */
+    private record Awaiting(String name, int delta, int total, int expire) {}
 
     /** 낚시 중 나타난 떨어진 아이템(ItemEntity). 아이템 내용은 몇 틱 뒤에 도착하므로 기다렸다가 확인한다. */
     private static class Pending {
@@ -115,10 +118,9 @@ public class HyperFishLogClient implements ClientModInitializer {
 
     private final List<Pending> pending = new ArrayList<>();
     private int tickCounter = 0;
-    private String lastKey = "";
-    private int lastTick = -1000;
 
-    private Holding holding = null;
+    private final List<Candidate> candidates = new ArrayList<>();
+    private final List<Awaiting> awaiting = new ArrayList<>();
 
     /** 직전 틱의 가방 설명 합계: 물고기 이름 -> 총 개수 */
     private Map<String, Integer> prevBagTotals = null;
@@ -175,7 +177,7 @@ public class HyperFishLogClient implements ClientModInitializer {
             ItemStack st = p.entity.getItem();
             if (!st.isEmpty()) {
                 if (isFish(st)) {
-                    announceOnce(client, st.copy());
+                    addCandidate(client, st.copy());
                 }
                 it.remove();
             } else if (p.age > 20 || p.entity.isRemoved()) {
@@ -201,7 +203,7 @@ public class HyperFishLogClient implements ClientModInitializer {
                 if (e.getValue() > before) {
                     ItemStack st = stacks.get(e.getKey());
                     if (st != null && isFish(st)) {
-                        announceOnce(client, st.copy());
+                        announceOwned(client, st.copy()); // 내 인벤토리가 실제로 늘었으니 내 물고기
                     }
                 }
             }
@@ -213,10 +215,9 @@ public class HyperFishLogClient implements ClientModInitializer {
         handleBag(client, bagTotals);
         syncFromScreen(client, player, bagTotals);
 
-        // 가방 개수 변화가 없으면(인벤토리로 들어간 경우 등) 기다리던 알림을 그냥 표시
-        if (holding != null && tickCounter >= holding.deadline()) {
-            flushHolding(client);
-        }
+        // 짝을 못 찾은 후보는 버린다 (내 가방/인벤토리가 안 늘었으면 다른 사람의 물고기라는 뜻)
+        candidates.removeIf(c -> tickCounter > c.expire());
+        awaiting.removeIf(a -> tickCounter > a.expire());
     }
 
     /**
@@ -237,7 +238,8 @@ public class HyperFishLogClient implements ClientModInitializer {
         lastHookPos = null;
         prevTotals = null;
         prevBagTotals = null;
-        holding = null;
+        candidates.clear();
+        awaiting.clear();
         tally.clear();
         trusted.clear();
         pending.clear();
@@ -359,26 +361,41 @@ public class HyperFishLogClient implements ClientModInitializer {
 
     // ---------------------------------------------------------------- 낚은 물고기 알림
 
-    /** 같은 물고기를 2초 안에 두 번 알리지 않는다 (아이템 엔티티 + 인벤토리 변화 중복 방지) */
-    private void announceOnce(Minecraft client, ItemStack stack) {
-        String key = keyOf(stack);
-        if (key.equals(lastKey) && tickCounter - lastTick < 40) return;
-        lastKey = key;
-        lastTick = tickCounter;
-
-        flushHolding(client); // 앞의 알림이 남아 있으면 먼저 표시
-
+    /**
+     * 내 찌 근처에서 물고기 아이템이 나타났다. 내 것인지 아직 모르므로 알리지 않고 후보로만 둔다.
+     * 이미 내 가방 개수가 늘어 있었다면(순서가 반대인 경우) 바로 확정한다.
+     */
+    private void addCandidate(Minecraft client, ItemStack stack) {
         Component hoverName = stack.getHoverName();
         Tier tier = judge(findStarGlyphs(hoverName));
         String name = stripStarGlyphs(hoverName.getString());
-        holding = new Holding(stack, name, tier, tickCounter + HOLD_TICKS);
+
+        for (Iterator<Awaiting> it = awaiting.iterator(); it.hasNext(); ) {
+            Awaiting a = it.next();
+            if (a.name().equals(name)) {
+                it.remove();
+                confirmBag(client, stack, name, tier, a.delta(), a.total());
+                return;
+            }
+        }
+        candidates.add(new Candidate(stack, name, tier, tickCounter + CANDIDATE_TICKS));
     }
 
-    private void flushHolding(Minecraft client) {
-        if (holding != null) {
-            announce(client, holding.stack(), null);
-            holding = null;
+    /** 내 인벤토리에 물고기가 실제로 늘었을 때 (확실히 내 것): 바로 알린다 */
+    private void announceOwned(Minecraft client, ItemStack stack) {
+        String name = stripStarGlyphs(stack.getHoverName().getString());
+        candidates.removeIf(c -> c.name().equals(name)); // 같은 물고기의 아이템 후보는 정리
+        announce(client, stack, null);
+    }
+
+    /** 내 가방 개수가 늘어서 내 것으로 확정된 물고기: 등급별 개수를 올리고 알린다 */
+    private void confirmBag(Minecraft client, ItemStack stack, String name, Tier tier, int delta, int total) {
+        int[] t = tally.computeIfAbsent(name, k -> new int[Tier.values().length]);
+        if (trusted.contains(name)) {
+            t[tier.ordinal()] += delta;
+            if (sum(t) != total) trusted.remove(name);
         }
+        announce(client, stack, bagSuffix(name, tier, total));
     }
 
     private boolean isFish(ItemStack stack) {
@@ -434,14 +451,22 @@ public class HyperFishLogClient implements ClientModInitializer {
                 int before = prevBagTotals.getOrDefault(name, 0);
                 if (now == before) continue;
 
-                if (now > before && holding != null && holding.name().equals(name)) {
-                    int[] t = tally.computeIfAbsent(name, k -> new int[Tier.values().length]);
-                    if (trusted.contains(name)) {
-                        t[holding.tier().ordinal()] += now - before;
-                        if (sum(t) != now) trusted.remove(name);
+                if (now > before && watchLeft > 0) {
+                    // 낚시 중에 내 가방이 늘었다 = 내가 낚은 물고기. 짝이 되는 아이템 후보를 찾는다
+                    int delta = now - before;
+                    Candidate found = null;
+                    for (Candidate c : candidates) {
+                        if (c.name().equals(name)) {
+                            found = c;
+                            break;
+                        }
                     }
-                    announce(client, holding.stack(), bagSuffix(name, holding.tier(), now));
-                    holding = null;
+                    if (found != null) {
+                        candidates.remove(found);
+                        confirmBag(client, found.stack(), name, found.tier(), delta, now);
+                    } else {
+                        awaiting.add(new Awaiting(name, delta, now, tickCounter + CANDIDATE_TICKS));
+                    }
                 } else {
                     // 합계는 바뀌었는데 어떤 등급인지 모름 (판매, 요리, 옮김 등) -> 가방을 다시 열 때까지 믿지 않는다
                     trusted.remove(name);
