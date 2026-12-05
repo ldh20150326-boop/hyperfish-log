@@ -22,6 +22,7 @@ import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -101,6 +102,13 @@ public class HyperFishLogClient implements ClientModInitializer {
         }
     }
 
+    /** 내 찌 주변(칸)에서 나타난 아이템만 내 것으로 본다 */
+    private static final double NEAR_HOOK = 2.5;
+    /** 내 바로 옆(칸)에서 나타난 아이템도 내 것으로 본다 (가방 등으로 바로 받는 경우) */
+    private static final double NEAR_PLAYER = 2.0;
+
+    private Vec3 lastHookPos = null;
+
     /** 직전 틱의 인벤토리: 아이템 종류(key) -> 총 개수 */
     private Map<String, Integer> prevTotals = null;
     private int watchLeft = 0;
@@ -138,7 +146,7 @@ public class HyperFishLogClient implements ClientModInitializer {
 
         // 낚시 중(또는 직후)에 떨어진 아이템이 나타나면 기록해 둔다 (낚시 가방에 바로 들어가는 경우 대비)
         ClientEntityEvents.ENTITY_LOAD.register((entity, world) -> {
-            if (entity instanceof ItemEntity itemEntity && watchLeft > 0) {
+            if (entity instanceof ItemEntity itemEntity && watchLeft > 0 && isNearMyFishing(itemEntity)) {
                 pending.add(new Pending(itemEntity));
             }
         });
@@ -153,6 +161,7 @@ public class HyperFishLogClient implements ClientModInitializer {
 
         if (player.fishing != null) {
             watchLeft = WATCH_TICKS;
+            lastHookPos = player.fishing.position(); // 내 찌의 마지막 위치 기억
         } else if (watchLeft > 0) {
             watchLeft--;
         }
@@ -210,7 +219,22 @@ public class HyperFishLogClient implements ClientModInitializer {
         }
     }
 
+    /**
+     * 다른 사람이 낚은 물고기를 걸러내기 위해, 떨어진 아이템이 "내 찌 근처" 또는 "내 바로 옆"에서
+     * 나타난 경우에만 내가 낚은 것으로 본다.
+     */
+    private boolean isNearMyFishing(ItemEntity item) {
+        Minecraft mc = Minecraft.getInstance();
+        Player player = mc.player;
+        if (player == null) return false;
+
+        Vec3 pos = item.position();
+        if (lastHookPos != null && pos.distanceToSqr(lastHookPos) < NEAR_HOOK * NEAR_HOOK) return true;
+        return pos.distanceToSqr(player.position()) < NEAR_PLAYER * NEAR_PLAYER;
+    }
+
     private void reset() {
+        lastHookPos = null;
         prevTotals = null;
         prevBagTotals = null;
         holding = null;
