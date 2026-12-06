@@ -122,6 +122,8 @@ public class HyperFishLogClient implements ClientModInitializer {
     private final List<Pending> pending = new ArrayList<>();
     private int tickCounter = 0;
 
+    private boolean bagWarned = false;
+
     private final List<Candidate> candidates = new ArrayList<>();
     private final List<Awaiting> awaiting = new ArrayList<>();
 
@@ -215,6 +217,13 @@ public class HyperFishLogClient implements ClientModInitializer {
 
         // 가방 설명의 합계 변화 처리 + 가방 창이 열려 있으면 등급별 개수 맞추기
         Map<String, Integer> bagTotals = parseBagTotals(player);
+        if (!bagWarned && bagTotals.isEmpty()) {
+            String problem = bagProblem(player);
+            if (problem != null) {
+                bagWarned = true;
+                client.player.sendSystemMessage(Component.literal(problem).withStyle(ChatFormatting.RED));
+            }
+        }
         handleBag(client, bagTotals);
         syncFromScreen(client, player, bagTotals);
 
@@ -451,8 +460,13 @@ public class HyperFishLogClient implements ClientModInitializer {
         int size = player.getInventory().getContainerSize();
         for (int i = 0; i < size; i++) {
             ItemStack s = player.getInventory().getItem(i);
-            if (s.isEmpty() || isFish(s)) continue;
-            if (bagItemOnly && !s.is(Items.LEATHER_HORSE_ARMOR)) continue;
+            if (s.isEmpty()) continue;
+            if (bagItemOnly) {
+                // 낚시 가방(가죽 말 갑옷)은 설명에 "물고기"라는 글자가 있어도 물고기로 보지 않는다
+                if (!s.is(Items.LEATHER_HORSE_ARMOR)) continue;
+            } else if (isFish(s)) {
+                continue;
+            }
             ItemLore lore = s.get(DataComponents.LORE);
             if (lore == null) continue;
             for (Component line : lore.lines()) {
@@ -467,6 +481,30 @@ public class HyperFishLogClient implements ClientModInitializer {
             }
         }
         return result;
+    }
+
+    /** 낚시 가방은 인벤토리에 있는데 설명에서 "이름 | N개"를 하나도 못 읽었을 때 한 번만 알려 주는 안내 */
+    private String bagProblem(Player player) {
+        int size = player.getInventory().getContainerSize();
+        for (int i = 0; i < size; i++) {
+            ItemStack s = player.getInventory().getItem(i);
+            if (s.isEmpty() || !s.is(Items.LEATHER_HORSE_ARMOR)) continue;
+
+            StringBuilder sb = new StringBuilder("[진단] 낚시 가방은 찾았는데 설명에서 '이름 | 개수'를 못 읽었어요 (가방이 비어 있으면 정상). 설명: ");
+            ItemLore lore = s.get(DataComponents.LORE);
+            if (lore == null) {
+                sb.append("(설명 없음)");
+            } else {
+                int n = 0;
+                for (Component line : lore.lines()) {
+                    if (n++ >= 6) break;
+                    String t = line.getString();
+                    sb.append(t.length() > 50 ? t.substring(0, 50) + "..." : t).append(" / ");
+                }
+            }
+            return sb.toString();
+        }
+        return null;
     }
 
     private static int sum(int[] arr) {
