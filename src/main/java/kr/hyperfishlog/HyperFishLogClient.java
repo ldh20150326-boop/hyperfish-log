@@ -349,11 +349,12 @@ public class HyperFishLogClient implements ClientModInitializer {
         String text = "내구도 " + left + " / " + max;
         int width = mc.font.width(text);
 
-        // 화면 아래, 돈 표시 오른쪽: 가운데에서 오른쪽으로 150칸, 돈 첫째 줄 높이
+        // 화면 아래, 돈 표시 바로 위: 가운데에서 오른쪽으로 100칸(돈 표시 왼쪽 끝, 배고픔 바 오른쪽 끝보다 바깥),
+        // 돈 첫째 줄(아래에서 27칸)보다 13칸 위
         int screenW = mc.getWindow().getGuiScaledWidth();
         int screenH = mc.getWindow().getGuiScaledHeight();
-        int x = screenW / 2 + 150;
-        int y = screenH - 27;
+        int x = screenW / 2 + 100;
+        int y = screenH - 40;
         if (x + width + 2 > screenW) x = screenW - width - 2; // 화면 밖으로 나가면 왼쪽으로 당김
         graphics.fill(x - 2, y - 2, x + width + 2, y + 10, 0x88000000);
         graphics.text(mc.font, text, x, y, color, true);
