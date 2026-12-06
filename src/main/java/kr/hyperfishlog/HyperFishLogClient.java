@@ -408,10 +408,7 @@ public class HyperFishLogClient implements ClientModInitializer {
         trusted.remove(a.name()); // 어떤 등급이 늘었는지 모르므로 등급별 개수는 다시 가방을 열 때까지 믿지 않는다
 
         MutableComponent msg = Component.literal("[낚시] ").withStyle(ChatFormatting.AQUA)
-                .append(Component.literal(a.name()).withStyle(ChatFormatting.WHITE))
-                .append(Component.literal("  별 ? (등급 확인 불가)").withStyle(ChatFormatting.RED))
-                .append(Component.literal("  (" + bagSuffix(a.name(), Tier.UNKNOWN, a.total()) + ")")
-                        .withStyle(ChatFormatting.GRAY));
+                .append(Component.literal(a.name()).withStyle(ChatFormatting.WHITE));
         client.player.sendSystemMessage(msg);
     }
 
@@ -608,22 +605,6 @@ public class HyperFishLogClient implements ClientModInitializer {
 
         MutableComponent msg = Component.literal("[낚시] ").withStyle(ChatFormatting.AQUA)
                 .append(hoverName.copy());
-
-        if (tier == Tier.UNKNOWN) {
-            // 아직 모르는 별 글자: 코드를 보여줘서 나중에 등록할 수 있게 한다
-            StringBuilder codes = new StringBuilder();
-            for (Glyph g : glyphs) {
-                codes.append(String.format("U+%04X ", g.codePoint()));
-            }
-            msg.append(Component.literal("  별 ? (" + codes.toString().trim() + ")").withStyle(tier.color));
-        } else {
-            // 별 아이콘은 이름 옆에 이미 그대로 나오므로 등급 이름만 덧붙인다
-            msg.append(Component.literal("  " + tier.label).withStyle(tier.color));
-        }
-
-        if (suffix != null) {
-            msg.append(Component.literal("  (" + suffix + ")").withStyle(ChatFormatting.GRAY));
-        }
 
         client.player.sendSystemMessage(msg);
 
