@@ -21,6 +21,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.ItemLore;
 import net.minecraft.world.phys.Vec3;
 
@@ -90,7 +91,7 @@ public class HyperFishLogClient implements ClientModInitializer {
     private record Glyph(int codePoint, int rgb) {}
 
     /** 내 찌 근처에서 나타난 물고기 아이템 후보. 내 것인지는 내 가방/인벤토리 개수가 늘어야 확정된다. */
-    private record Candidate(ItemStack stack, String name, Tier tier, int expire) {}
+    private record Candidate(ItemStack stack, String name, Tier tier, int expire, Vec3 pos) {}
 
     /** 내 가방 개수는 늘었는데 아직 어떤 물고기 아이템인지 못 찾은 경우 */
     private record Awaiting(String name, int delta, int total, int expire) {}
@@ -105,10 +106,12 @@ public class HyperFishLogClient implements ClientModInitializer {
         }
     }
 
-    /** 내 찌 주변(칸)에서 나타난 아이템만 내 것으로 본다 */
-    private static final double NEAR_HOOK = 2.5;
-    /** 내 바로 옆(칸)에서 나타난 아이템도 내 것으로 본다 (가방 등으로 바로 받는 경우) */
-    private static final double NEAR_PLAYER = 2.0;
+    /**
+     * 내 찌/내 주변 이 거리(칸) 안에서 나타난 물고기 아이템만 "후보"로 둔다.
+     * 내 것인지는 내 가방 개수가 늘었는지로 확정하고, 후보가 여러 개면 가장 가까운 것을 고른다.
+     */
+    private static final double NEAR_HOOK = 12.0;
+    private static final double NEAR_PLAYER = 12.0;
 
     private Vec3 lastHookPos = null;
 
@@ -177,7 +180,7 @@ public class HyperFishLogClient implements ClientModInitializer {
             ItemStack st = p.entity.getItem();
             if (!st.isEmpty()) {
                 if (isFish(st)) {
-                    addCandidate(client, st.copy());
+                    addCandidate(client, st.copy(), p.entity.position());
                 }
                 it.remove();
             } else if (p.age > 20 || p.entity.isRemoved()) {
@@ -217,7 +220,15 @@ public class HyperFishLogClient implements ClientModInitializer {
 
         // 짝을 못 찾은 후보는 버린다 (내 가방/인벤토리가 안 늘었으면 다른 사람의 물고기라는 뜻)
         candidates.removeIf(c -> tickCounter > c.expire());
-        awaiting.removeIf(a -> tickCounter > a.expire());
+
+        // 내 가방은 늘었는데 짝이 되는 물고기 아이템을 끝내 못 찾았으면, 등급은 모르지만 이름과 개수는 알려 준다
+        for (Iterator<Awaiting> it = awaiting.iterator(); it.hasNext(); ) {
+            Awaiting a = it.next();
+            if (tickCounter > a.expire()) {
+                it.remove();
+                announceBagOnly(client, a);
+            }
+        }
     }
 
     /**
@@ -366,7 +377,7 @@ public class HyperFishLogClient implements ClientModInitializer {
      * 내 찌 근처에서 물고기 아이템이 나타났다. 내 것인지 아직 모르므로 알리지 않고 후보로만 둔다.
      * 이미 내 가방 개수가 늘어 있었다면(순서가 반대인 경우) 바로 확정한다.
      */
-    private void addCandidate(Minecraft client, ItemStack stack) {
+    private void addCandidate(Minecraft client, ItemStack stack, Vec3 pos) {
         Component hoverName = stack.getHoverName();
         Tier tier = judge(findStarGlyphs(hoverName));
         String name = stripStarGlyphs(hoverName.getString());
@@ -379,7 +390,20 @@ public class HyperFishLogClient implements ClientModInitializer {
                 return;
             }
         }
-        candidates.add(new Candidate(stack, name, tier, tickCounter + CANDIDATE_TICKS));
+        candidates.add(new Candidate(stack, name, tier, tickCounter + CANDIDATE_TICKS, pos));
+    }
+
+    /** 가방 개수만 알고 아이템은 못 찾은 경우: 이름과 총 개수만 표시 (등급 모름) */
+    private void announceBagOnly(Minecraft client, Awaiting a) {
+        if (client.player == null) return;
+        trusted.remove(a.name()); // 어떤 등급이 늘었는지 모르므로 등급별 개수는 다시 가방을 열 때까지 믿지 않는다
+
+        MutableComponent msg = Component.literal("[낚시] ").withStyle(ChatFormatting.AQUA)
+                .append(Component.literal(a.name()).withStyle(ChatFormatting.WHITE))
+                .append(Component.literal("  별 ? (등급 확인 불가)").withStyle(ChatFormatting.RED))
+                .append(Component.literal("  (" + bagSuffix(a.name(), Tier.UNKNOWN, a.total()) + ")")
+                        .withStyle(ChatFormatting.GRAY));
+        client.player.sendSystemMessage(msg);
     }
 
     /** 내 인벤토리에 물고기가 실제로 늘었을 때 (확실히 내 것): 바로 알린다 */
@@ -416,11 +440,19 @@ public class HyperFishLogClient implements ClientModInitializer {
 
     /** 인벤토리의 물고기가 아닌 아이템 설명에서 "이름 | N개" 줄을 모아 이름별 총 개수로 만든다 (가방 아이템) */
     private Map<String, Integer> parseBagTotals(Player player) {
+        // 낚시 가방 아이템(가죽 말 갑옷)만 먼저 보고, 없으면 설명에 개수가 적힌 다른 아이템도 본다
+        Map<String, Integer> result = parseBagTotals(player, true);
+        if (result.isEmpty()) result = parseBagTotals(player, false);
+        return result;
+    }
+
+    private Map<String, Integer> parseBagTotals(Player player, boolean bagItemOnly) {
         Map<String, Integer> result = new HashMap<>();
         int size = player.getInventory().getContainerSize();
         for (int i = 0; i < size; i++) {
             ItemStack s = player.getInventory().getItem(i);
             if (s.isEmpty() || isFish(s)) continue;
+            if (bagItemOnly && !s.is(Items.LEATHER_HORSE_ARMOR)) continue;
             ItemLore lore = s.get(DataComponents.LORE);
             if (lore == null) continue;
             for (Component line : lore.lines()) {
@@ -455,11 +487,17 @@ public class HyperFishLogClient implements ClientModInitializer {
                 if (now > before && watchLeft > 0) {
                     // 낚시 중에 내 가방이 늘었다 = 내가 낚은 물고기. 짝이 되는 아이템 후보를 찾는다
                     int delta = now - before;
+                    // 같은 이름의 후보 중 내 찌(없으면 나)에서 가장 가까운 것을 고른다
+                    Vec3 origin = lastHookPos;
+                    if (origin == null && client.player != null) origin = client.player.position();
                     Candidate found = null;
+                    double best = Double.MAX_VALUE;
                     for (Candidate c : candidates) {
-                        if (c.name().equals(name)) {
+                        if (!c.name().equals(name)) continue;
+                        double d = origin == null ? 0 : c.pos().distanceToSqr(origin);
+                        if (d < best) {
+                            best = d;
                             found = c;
-                            break;
                         }
                     }
                     if (found != null) {
