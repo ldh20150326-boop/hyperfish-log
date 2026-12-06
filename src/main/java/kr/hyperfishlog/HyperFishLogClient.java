@@ -228,7 +228,17 @@ public class HyperFishLogClient implements ClientModInitializer {
         syncFromScreen(client, player, bagTotals);
 
         // 짝을 못 찾은 후보는 버린다 (내 가방/인벤토리가 안 늘었으면 다른 사람의 물고기라는 뜻)
-        candidates.removeIf(c -> tickCounter > c.expire());
+        // 단, 가방 설명은 물고기 3종까지만 보여 주므로(나머지는 "외 N종") 가방 합계로 못 찾는 물고기가 있다.
+        // 내 찌 바로 옆(2.5칸 이내)에서 나온 것은 내 물고기로 보고 그대로 알려 준다.
+        for (Iterator<Candidate> ci = candidates.iterator(); ci.hasNext(); ) {
+            Candidate c = ci.next();
+            if (tickCounter > c.expire()) {
+                ci.remove();
+                if (lastHookPos != null && c.pos().distanceToSqr(lastHookPos) < 2.5 * 2.5) {
+                    announce(client, c.stack(), null);
+                }
+            }
+        }
 
         // 내 가방은 늘었는데 짝이 되는 물고기 아이템을 끝내 못 찾았으면, 등급은 모르지만 이름과 개수는 알려 준다
         for (Iterator<Awaiting> it = awaiting.iterator(); it.hasNext(); ) {
