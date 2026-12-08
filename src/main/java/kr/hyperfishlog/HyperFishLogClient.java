@@ -114,6 +114,8 @@ public class HyperFishLogClient implements ClientModInitializer {
     private static final double NEAR_PLAYER = 12.0;
 
     private Vec3 lastHookPos = null;
+    private boolean hookOut = false;
+    private int hookGoneTick = -10000;
 
     /** 직전 틱의 인벤토리: 아이템 종류(key) -> 총 개수 */
     private Map<String, Integer> prevTotals = null;
@@ -169,11 +171,17 @@ public class HyperFishLogClient implements ClientModInitializer {
         if (player.fishing != null) {
             watchLeft = WATCH_TICKS;
             lastHookPos = player.fishing.position(); // 내 찌의 마지막 위치 기억
+            hookOut = true;
         } else if (watchLeft > 0) {
             watchLeft--;
         }
+        if (player.fishing == null && hookOut) {
+            hookOut = false;
+            hookGoneTick = tickCounter; // 내가 낚싯줄을 감은 순간
+        }
         boolean inWindow = watchLeft > 0;
         tickCounter++;
+        if (player.isUsingItem()) lastUseTick = tickCounter;
 
         // 떨어진 아이템의 내용이 도착하면 물고기인지 확인해서 알린다
         for (Iterator<Pending> it = pending.iterator(); it.hasNext(); ) {
@@ -234,7 +242,10 @@ public class HyperFishLogClient implements ClientModInitializer {
             Candidate c = ci.next();
             if (tickCounter > c.expire()) {
                 ci.remove();
-                if (lastHookPos != null && c.pos().distanceToSqr(lastHookPos) < 2.5 * 2.5) {
+                int created = c.expire() - CANDIDATE_TICKS;
+                // 내가 줄을 감은 바로 그 순간에 내 찌 자리에서 나온 것만 (옆 사람 것은 내 찌가 물속에 있을 때 나온다)
+                boolean mine = created >= hookGoneTick - 3 && created <= hookGoneTick + 12;
+                if (mine && lastHookPos != null && c.pos().distanceToSqr(lastHookPos) < 2.5 * 2.5) {
                     announce(client, c.stack(), null);
                 }
             }
@@ -266,6 +277,7 @@ public class HyperFishLogClient implements ClientModInitializer {
 
     private void reset() {
         lastHookPos = null;
+        hookOut = false;
         prevTotals = null;
         prevBagTotals = null;
         candidates.clear();
@@ -287,14 +299,23 @@ public class HyperFishLogClient implements ClientModInitializer {
     /** 버프 이름 -> 끝나는 시각(밀리초) */
     private final Map<String, Long> buffs = new LinkedHashMap<>();
 
+    /** 내가 마지막으로 아이템을 쓰던(먹던) 틱, 버프 목록을 마지막으로 본 틱 */
+    private int lastUseTick = -10000;
+    private int buffListTick = -10000;
+    private static final int OWN_BUFF_TICKS = 100;
+
     private void readBuffMessage(Component message) {
         long now = System.currentTimeMillis();
         for (String line : message.getString().split("\n")) {
             // 서버가 현재 버프 목록을 다시 알려 주는 줄이면 목록을 새로 시작 (끝난 버프가 남지 않게)
             if (line.contains("지금 걸린 버프")) {
                 buffs.clear();
+                buffListTick = tickCounter;
                 continue;
             }
+
+            // 내가 방금 먹었거나 내가 버프 목록을 열었을 때만 읽는다 (다른 사람이 먹은 알림은 무시)
+            if (tickCounter - lastUseTick > OWN_BUFF_TICKS && tickCounter - buffListTick > OWN_BUFF_TICKS) continue;
 
             Matcher m = BUFF_LINE.matcher(line);
             if (!m.find()) continue;
